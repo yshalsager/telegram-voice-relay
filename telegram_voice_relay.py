@@ -22,9 +22,7 @@ import re
 import shlex
 import signal
 import sys
-import time
 from asyncio.subprocess import PIPE as SUBPROCESS_PIPE
-from collections import Counter
 from datetime import UTC, datetime
 from os import environ
 from pathlib import Path
@@ -211,74 +209,6 @@ def take_mixed_tick(
     return mixed + bytes(tick_bytes - len(mixed)), dropped
 
 
-def log_stream_downloads(client: TelegramClient, every: float = 60.0) -> None:
-    """Log call-stream chunk downloads to diagnose Telegram rate limits.
-
-    Large channel calls deliver audio as chunks fetched with upload.getFile. Telethon sleeps through
-    flood errors and hides their exact name, so log each rejection plus per-minute request stats.
-    shortcut: patches Telethon internals (_call, mtprotosender); drop once the rate-limit cause is known.
-    """
-    from telethon.network import mtprotosender
-    from telethon.tl.functions.upload import GetFileRequest
-    from telethon.tl.types import InputGroupCallStream
-
-    def chunk(request):  # noqa: ANN001, ANN202
-        if isinstance(request, GetFileRequest) and isinstance(request.location, InputGroupCallStream):
-            return request.location
-        return None
-
-    def describe(loc) -> str:  # noqa: ANN001
-        return f"channel={loc.video_channel or 'audio'} quality={loc.video_quality} scale={loc.scale}"
-
-    to_error = mtprotosender.rpc_message_to_error
-
-    def rpc_message_to_error(rpc_error, request):  # noqa: ANN001, ANN202
-        if loc := chunk(request):
-            logging.warning(
-                "Stream chunk %s at %d ms rejected: %s",
-                describe(loc),
-                loc.time_ms,
-                rpc_error.error_message,
-            )
-        return to_error(rpc_error, request)
-
-    mtprotosender.rpc_message_to_error = rpc_message_to_error
-
-    stats: Counter[str] = Counter()
-    window = {"start": time.monotonic(), "bytes": 0, "slowest": 0.0}
-    original_call = client._call
-
-    async def _call(sender, request, ordered=False, flood_sleep_threshold=None):  # noqa: ANN001, ANN202, FBT002
-        loc = chunk(request)
-        if loc is None:
-            return await original_call(sender, request, ordered, flood_sleep_threshold)
-        started = time.monotonic()
-        try:
-            result = await original_call(sender, request, ordered, flood_sleep_threshold)
-        except Exception as exc:
-            stats[f"{describe(loc)} {type(exc).__name__}"] += 1
-            raise
-        else:
-            stats[describe(loc)] += 1
-            window["bytes"] += len(result.bytes)
-            return result
-        finally:
-            now = time.monotonic()
-            window["slowest"] = max(window["slowest"], now - started)
-            if now - window["start"] >= every:
-                logging.info(
-                    "Stream chunks in last %.0fs: %s; %d KiB; slowest %.1fs",
-                    now - window["start"],
-                    ", ".join(f"{key} x{count}" for key, count in stats.most_common()),
-                    window["bytes"] // 1024,
-                    window["slowest"],
-                )
-                stats.clear()
-                window.update(start=now, bytes=0, slowest=0.0)
-
-    client._call = _call
-
-
 async def record_call(args: argparse.Namespace) -> None:
     logging.basicConfig(
         level=getattr(logging, args.log_level.upper(), logging.INFO),
@@ -321,7 +251,6 @@ async def record_call(args: argparse.Namespace) -> None:
                 "The supplied session is not authorized. Log in using Telethon first and rerun the recorder."
             )
 
-        log_stream_downloads(client)
         call = PyTgCalls(client)
         await call.start()
         # Resolve once: filters.chat() resolves usernames on every update (~100/s for audio frames).
