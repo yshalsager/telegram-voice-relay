@@ -1,6 +1,7 @@
 # /// script
 # requires-python = ">=3.13"
 # dependencies = [
+#   "numpy",
 #   "py-tgcalls>=3.0.1,<4",
 #   "telethon",
 # ]
@@ -25,6 +26,7 @@ from datetime import UTC, datetime
 from os import environ
 from pathlib import Path
 
+import numpy as np
 from telethon import TelegramClient
 from telethon.errors import RPCError
 from telethon.sessions import StringSession
@@ -155,6 +157,34 @@ async def schedule_duration(duration: int, stop_event: asyncio.Event) -> None:
         pass
 
 
+# Live handoff pacing: write PCM to the live command every TICK seconds, padding with
+# silence when no frames arrived, so the consumer always sees real-time audio.
+LIVE_TICK = 0.02
+# Cap on buffered audio; beyond this the oldest audio is dropped to bound latency.
+LIVE_MAX_BUFFER_SECONDS = 1.0
+
+
+def mix_frames(frames: list[bytes]) -> bytes:
+    """Mix per-speaker s16le frames (one per SSRC) into one frame by summing and clipping."""
+    if len(frames) == 1:
+        return frames[0]
+    arrays = [np.frombuffer(frame, dtype="<i2") for frame in frames]
+    mixed = np.zeros(max(len(a) for a in arrays), dtype=np.int32)
+    for samples in arrays:
+        mixed[: len(samples)] += samples
+    return np.clip(mixed, -32768, 32767).astype("<i2").tobytes()
+
+
+def trim_buffer(buffer: bytearray, max_bytes: int, align: int) -> int:
+    """Drop the oldest audio so `buffer` holds at most `max_bytes`; keeps sample alignment."""
+    excess = len(buffer) - max_bytes
+    if excess <= 0:
+        return 0
+    excess += -excess % align
+    del buffer[:excess]
+    return excess
+
+
 async def record_call(args: argparse.Namespace) -> None:
     logging.basicConfig(
         level=getattr(logging, args.log_level.upper(), logging.INFO),
@@ -253,7 +283,6 @@ async def record_call(args: argparse.Namespace) -> None:
             record_stream = RecordStream(True, quality)
 
         live_proc: asyncio.subprocess.Process | None = None
-        live_queue: asyncio.Queue[bytes | None] | None = None
         live_task: asyncio.Task[None] | None = None
         live_monitor: asyncio.Task[None] | None = None
         live_active = False
@@ -274,23 +303,37 @@ async def record_call(args: argparse.Namespace) -> None:
                     f"Failed to start live command '{formatted_cmd}': {exc}"
                 ) from exc
 
-            live_queue = asyncio.Queue(maxsize=256)
-            live_queue_warned = False
+            sample_bytes = 2 * channels  # s16le
+            tick_bytes = round(sample_rate * LIVE_TICK) * sample_bytes
+            max_buffer_bytes = round(sample_rate * LIVE_MAX_BUFFER_SECONDS) * sample_bytes
+            silence = bytes(tick_bytes)
+            live_buffer = bytearray()
             live_active = True
 
             async def pump_live() -> None:
-                assert live_queue is not None
+                # Clock-driven writer: the live command gets exactly real-time PCM, with
+                # silence filling gaps (nobody speaking, network stalls) instead of nothing.
+                clock = asyncio.get_running_loop()
+                next_tick = clock.time()
+                dropped_total = 0
                 try:
-                    while True:
-                        chunk = await live_queue.get()
-                        if chunk is None:
-                            break
+                    while live_active:
                         if (
-                            not live_proc
+                            live_proc is None
                             or live_proc.stdin is None
                             or live_proc.stdin.is_closing()
                         ):
                             break
+                        dropped = trim_buffer(live_buffer, max_buffer_bytes, sample_bytes)
+                        if dropped:
+                            dropped_total += dropped
+                            logging.warning(
+                                "Live consumer is behind; dropped %.2fs of buffered audio.",
+                                dropped / sample_bytes / sample_rate,
+                            )
+                        chunk = bytes(live_buffer[:tick_bytes])
+                        del live_buffer[:tick_bytes]
+                        chunk += silence[len(chunk) :]
                         try:
                             live_proc.stdin.write(chunk)
                             await live_proc.stdin.drain()
@@ -299,7 +342,18 @@ async def record_call(args: argparse.Namespace) -> None:
                                 "Live command input closed unexpectedly; stopping..."
                             )
                             break
+                        next_tick += LIVE_TICK
+                        delay = next_tick - clock.time()
+                        if delay < -1:  # consumer blocked us for a while; don't burst to catch up
+                            next_tick = clock.time()
+                            delay = 0
+                        await asyncio.sleep(max(delay, 0))
                 finally:
+                    if dropped_total:
+                        logging.info(
+                            "Dropped %.2fs of audio in total to keep latency bounded.",
+                            dropped_total / sample_bytes / sample_rate,
+                        )
                     if (
                         live_proc
                         and live_proc.stdin
@@ -315,8 +369,6 @@ async def record_call(args: argparse.Namespace) -> None:
                     request_stop(
                         f"Live command exited with return code {returncode}; stopping..."
                     )
-                if live_queue is not None and live_active:
-                    await live_queue.put(None)
 
             live_task = asyncio.create_task(pump_live())
             live_monitor = asyncio.create_task(monitor_live())
@@ -328,32 +380,9 @@ async def record_call(args: argparse.Namespace) -> None:
 
             @call.on_update(stream_filter)
             async def _forward_stream(_: PyTgCalls, update: StreamFrames) -> None:  # noqa: ANN001
-                nonlocal live_queue_warned
-                if not live_active or live_queue is None:
-                    return
-                for frame in update.frames:
-                    if (
-                        live_proc is None
-                        or live_proc.stdin is None
-                        or live_proc.stdin.is_closing()
-                    ):
-                        return
-                    if (
-                        live_queue_warned
-                        and live_queue.qsize() < live_queue.maxsize // 2
-                    ):
-                        logging.info(
-                            "Live handoff consumer caught up; queue depth %d.",
-                            live_queue.qsize(),
-                        )
-                        live_queue_warned = False
-                    if live_queue.full() and not live_queue_warned:
-                        live_queue_warned = True
-                        logging.warning(
-                            "Live audio queue is full; waiting for consumer (size=%d).",
-                            live_queue.maxsize,
-                        )
-                    await live_queue.put(frame.frame)
+                # One frame per active speaker (SSRC) for the same time slice: mix, don't concatenate.
+                if live_active and update.frames:
+                    live_buffer.extend(mix_frames([frame.frame for frame in update.frames]))
 
         config = GroupCallConfig(
             invite_hash=args.invite_hash,
@@ -393,8 +422,6 @@ async def record_call(args: argparse.Namespace) -> None:
         with contextlib.suppress(NotInCallError):
             await call.leave_call(chat_id)
 
-        if live_queue is not None:
-            await live_queue.put(None)
         if live_task is not None:
             with contextlib.suppress(Exception):
                 await live_task
