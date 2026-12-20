@@ -1,7 +1,7 @@
 # /// script
 # requires-python = ">=3.13"
 # dependencies = [
-#   "py-tgcalls",
+#   "py-tgcalls>=3.0.1,<4",
 #   "telethon",
 # ]
 # ///
