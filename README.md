@@ -100,7 +100,7 @@ Internally this executes:
 uv run --script telegram_voice_relay.py $TG_CHAT \
   --quality low \
   --live-cmd "ffmpeg -f s16le -ar {sample_rate} -ac {channels} -i pipe:0 \
-      -stream_loop -1 -i black-loop.mp4 -c:v copy \
+      -re -stream_loop -1 -i black-loop.mp4 -c:v copy \
       -c:a aac -b:a 64k -threads 1 -f flv ${STREAM_SERVER}${STREAM_KEY}"
 ```
 
