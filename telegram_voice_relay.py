@@ -22,7 +22,9 @@ import re
 import shlex
 import signal
 import sys
+import time
 from asyncio.subprocess import PIPE as SUBPROCESS_PIPE
+from collections import Counter
 from datetime import UTC, datetime
 from os import environ
 from pathlib import Path
@@ -193,6 +195,90 @@ def trim_buffer(buffer: bytearray, max_bytes: int, align: int) -> int:
     return excess
 
 
+def take_mixed_tick(
+    buffers: dict[int, bytearray], tick_bytes: int, max_bytes: int, align: int
+) -> tuple[bytes, int]:
+    """Mix the next tick of every speaker's buffer; returns (PCM padded to tick_bytes, bytes dropped)."""
+    dropped = 0
+    chunks = []
+    for ssrc, buffer in list(buffers.items()):
+        dropped += trim_buffer(buffer, max_bytes, align)
+        chunks.append(bytes(buffer[:tick_bytes]))
+        del buffer[:tick_bytes]
+        if not buffer:
+            del buffers[ssrc]
+    mixed = mix_frames(chunks) if chunks else b""
+    return mixed + bytes(tick_bytes - len(mixed)), dropped
+
+
+def log_stream_downloads(client: TelegramClient, every: float = 60.0) -> None:
+    """Log call-stream chunk downloads to diagnose Telegram rate limits.
+
+    Large channel calls deliver audio as chunks fetched with upload.getFile. Telethon sleeps through
+    flood errors and hides their exact name, so log each rejection plus per-minute request stats.
+    shortcut: patches Telethon internals (_call, mtprotosender); drop once the rate-limit cause is known.
+    """
+    from telethon.network import mtprotosender
+    from telethon.tl.functions.upload import GetFileRequest
+    from telethon.tl.types import InputGroupCallStream
+
+    def chunk(request):  # noqa: ANN001, ANN202
+        if isinstance(request, GetFileRequest) and isinstance(request.location, InputGroupCallStream):
+            return request.location
+        return None
+
+    def describe(loc) -> str:  # noqa: ANN001
+        return f"channel={loc.video_channel or 'audio'} quality={loc.video_quality} scale={loc.scale}"
+
+    to_error = mtprotosender.rpc_message_to_error
+
+    def rpc_message_to_error(rpc_error, request):  # noqa: ANN001, ANN202
+        if loc := chunk(request):
+            logging.warning(
+                "Stream chunk %s at %d ms rejected: %s",
+                describe(loc),
+                loc.time_ms,
+                rpc_error.error_message,
+            )
+        return to_error(rpc_error, request)
+
+    mtprotosender.rpc_message_to_error = rpc_message_to_error
+
+    stats: Counter[str] = Counter()
+    window = {"start": time.monotonic(), "bytes": 0, "slowest": 0.0}
+    original_call = client._call
+
+    async def _call(sender, request, ordered=False, flood_sleep_threshold=None):  # noqa: ANN001, ANN202, FBT002
+        loc = chunk(request)
+        if loc is None:
+            return await original_call(sender, request, ordered, flood_sleep_threshold)
+        started = time.monotonic()
+        try:
+            result = await original_call(sender, request, ordered, flood_sleep_threshold)
+        except Exception as exc:
+            stats[f"{describe(loc)} {type(exc).__name__}"] += 1
+            raise
+        else:
+            stats[describe(loc)] += 1
+            window["bytes"] += len(result.bytes)
+            return result
+        finally:
+            now = time.monotonic()
+            window["slowest"] = max(window["slowest"], now - started)
+            if now - window["start"] >= every:
+                logging.info(
+                    "Stream chunks in last %.0fs: %s; %d KiB; slowest %.1fs",
+                    now - window["start"],
+                    ", ".join(f"{key} x{count}" for key, count in stats.most_common()),
+                    window["bytes"] // 1024,
+                    window["slowest"],
+                )
+                stats.clear()
+                window.update(start=now, bytes=0, slowest=0.0)
+
+    client._call = _call
+
+
 async def record_call(args: argparse.Namespace) -> None:
     logging.basicConfig(
         level=getattr(logging, args.log_level.upper(), logging.INFO),
@@ -235,6 +321,7 @@ async def record_call(args: argparse.Namespace) -> None:
                 "The supplied session is not authorized. Log in using Telethon first and rerun the recorder."
             )
 
+        log_stream_downloads(client)
         call = PyTgCalls(client)
         await call.start()
         # Resolve once: filters.chat() resolves usernames on every update (~100/s for audio frames).
@@ -314,8 +401,8 @@ async def record_call(args: argparse.Namespace) -> None:
             sample_bytes = 2 * channels  # s16le
             tick_bytes = round(sample_rate * LIVE_TICK) * sample_bytes
             max_buffer_bytes = round(sample_rate * LIVE_MAX_BUFFER_SECONDS) * sample_bytes
-            silence = bytes(tick_bytes)
-            live_buffer = bytearray()
+            # One jitter buffer per speaker (SSRC), mixed on each tick.
+            live_buffers: dict[int, bytearray] = {}
             live_active = True
 
             async def pump_live() -> None:
@@ -324,6 +411,8 @@ async def record_call(args: argparse.Namespace) -> None:
                 clock = asyncio.get_running_loop()
                 next_tick = clock.time()
                 dropped_total = 0
+                dropped_unlogged = 0
+                last_drop_log = 0.0
                 try:
                     while live_active:
                         if (
@@ -332,16 +421,18 @@ async def record_call(args: argparse.Namespace) -> None:
                             or live_proc.stdin.is_closing()
                         ):
                             break
-                        dropped = trim_buffer(live_buffer, max_buffer_bytes, sample_bytes)
-                        if dropped:
-                            dropped_total += dropped
+                        chunk, dropped = take_mixed_tick(
+                            live_buffers, tick_bytes, max_buffer_bytes, sample_bytes
+                        )
+                        dropped_total += dropped
+                        dropped_unlogged += dropped
+                        if dropped_unlogged and clock.time() - last_drop_log >= 10:
                             logging.warning(
-                                "Live consumer is behind; dropped %.2fs of buffered audio.",
-                                dropped / sample_bytes / sample_rate,
+                                "Live audio arrives faster than real time; dropped %.2fs of buffered audio.",
+                                dropped_unlogged / sample_bytes / sample_rate,
                             )
-                        chunk = bytes(live_buffer[:tick_bytes])
-                        del live_buffer[:tick_bytes]
-                        chunk += silence[len(chunk) :]
+                            dropped_unlogged = 0
+                            last_drop_log = clock.time()
                         try:
                             live_proc.stdin.write(chunk)
                             await live_proc.stdin.drain()
@@ -388,9 +479,12 @@ async def record_call(args: argparse.Namespace) -> None:
 
             @call.on_update(stream_filter)
             async def _forward_stream(_: PyTgCalls, update: StreamFrames) -> None:  # noqa: ANN001
-                # One frame per active speaker (SSRC) for the same time slice: mix, don't concatenate.
-                if live_active and update.frames:
-                    live_buffer.extend(mix_frames([frame.frame for frame in update.frames]))
+                # Buffer per SSRC instead of treating an update as one time slice: ntgcalls 3.0.7
+                # never sets the source count when the call is streamed as chunks, so each speaker's
+                # 10ms frame arrives as its own update (N speakers = N updates per 10ms).
+                if live_active:
+                    for frame in update.frames:
+                        live_buffers.setdefault(frame.ssrc, bytearray()).extend(frame.frame)
 
         config = GroupCallConfig(
             invite_hash=args.invite_hash,
