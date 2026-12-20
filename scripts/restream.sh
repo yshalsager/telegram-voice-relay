@@ -18,7 +18,7 @@ exec 3<&0
 trap '' PIPE
 
 while true; do
-  if ffmpeg -hide_banner -loglevel info \
+  if "${FFMPEG:-ffmpeg}" -hide_banner -loglevel info \
     -thread_queue_size "$queue_size" \
     -f s16le -ar "$sample_rate" -ac "$channels" -i pipe:3 \
     "$@"; then
