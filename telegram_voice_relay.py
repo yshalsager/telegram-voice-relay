@@ -18,6 +18,7 @@ import argparse
 import asyncio
 import contextlib
 import logging
+import re
 import shlex
 import signal
 import sys
@@ -162,6 +163,13 @@ async def schedule_duration(duration: int, stop_event: asyncio.Event) -> None:
 LIVE_TICK = 0.02
 # Cap on buffered audio; beyond this the oldest audio is dropped to bound latency.
 LIVE_MAX_BUFFER_SECONDS = 1.0
+# Last path segment of an RTMP(S) URL is the stream key.
+RTMP_KEY_RE = re.compile(r"(rtmps?://\S+/)[^/\s:'\"]+")
+
+
+def redact(text: str) -> str:
+    """Hide RTMP stream keys before logging."""
+    return RTMP_KEY_RE.sub(r"\1<redacted>", text)
 
 
 def mix_frames(frames: list[bytes]) -> bytes:
@@ -292,7 +300,7 @@ async def record_call(args: argparse.Namespace) -> None:
                 sample_rate=sample_rate,
                 channels=channels,
             )
-            logging.info("Starting live handoff command: %s", formatted_cmd)
+            logging.info("Starting live handoff command: %s", redact(formatted_cmd))
             try:
                 live_proc = await asyncio.create_subprocess_exec(
                     *shlex.split(formatted_cmd),
@@ -300,7 +308,7 @@ async def record_call(args: argparse.Namespace) -> None:
                 )
             except FileNotFoundError as exc:
                 raise RuntimeError(
-                    f"Failed to start live command '{formatted_cmd}': {exc}"
+                    f"Failed to start live command '{redact(formatted_cmd)}': {exc}"
                 ) from exc
 
             sample_bytes = 2 * channels  # s16le

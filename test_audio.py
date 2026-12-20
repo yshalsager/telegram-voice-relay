@@ -4,7 +4,7 @@ asyncio.set_event_loop(asyncio.new_event_loop())  # pytgcalls grabs a loop at im
 
 import numpy as np
 
-from telegram_voice_relay import mix_frames, trim_buffer
+from telegram_voice_relay import mix_frames, redact, trim_buffer
 
 
 def test_mix_frames_sums_and_clips():
@@ -21,7 +21,15 @@ def test_trim_buffer_keeps_alignment():
     assert trim_buffer(buf, 8, 4) == 0 and len(buf) == 4
 
 
+def test_redact_hides_stream_key():
+    cmd = "x -f flv rtmps://a.rtmps.youtube.com:443/live2/abcd-1234 -y"
+    assert redact(cmd) == "x -f flv rtmps://a.rtmps.youtube.com:443/live2/<redacted> -y"
+    assert redact("rtmp://host/app/key'") == "rtmp://host/app/<redacted>'"
+    assert redact("Error opening output rtmp://h/app/k1: I/O") == "Error opening output rtmp://h/app/<redacted>: I/O"
+
+
 if __name__ == "__main__":
     test_mix_frames_sums_and_clips()
     test_trim_buffer_keeps_alignment()
+    test_redact_hides_stream_key()
     print("ok")
