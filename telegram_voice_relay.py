@@ -199,6 +199,8 @@ async def record_call(args: argparse.Namespace) -> None:
 
         call = PyTgCalls(client)
         await call.start()
+        # Resolve once: filters.chat() resolves usernames on every update (~100/s for audio frames).
+        chat_id = await call.resolve_chat_id(args.chat)
 
         def request_stop(reason: str) -> None:
             if not stop_event.is_set():
@@ -225,7 +227,7 @@ async def record_call(args: argparse.Namespace) -> None:
             )
 
         @call.on_update(
-            filters.chat(args.chat) & filters.chat_update(ChatUpdate.Status.LEFT_CALL)
+            filters.chat(chat_id) & filters.chat_update(ChatUpdate.Status.LEFT_CALL)
         )
         async def _on_left(_: PyTgCalls, update: ChatUpdate):  # noqa: ANN001 - signature fixed by library
             request_stop(f"Voice chat ended (status={update.status}).")
@@ -319,7 +321,7 @@ async def record_call(args: argparse.Namespace) -> None:
             live_task = asyncio.create_task(pump_live())
             live_monitor = asyncio.create_task(monitor_live())
 
-            stream_filter = filters.chat(args.chat) & filters.stream_frame(
+            stream_filter = filters.chat(chat_id) & filters.stream_frame(
                 Direction.INCOMING,
                 Device.MICROPHONE,
             )
@@ -373,7 +375,7 @@ async def record_call(args: argparse.Namespace) -> None:
             destination_label,
         )
         try:
-            await call.record(args.chat, record_stream, config=config)
+            await call.record(chat_id, record_stream, config=config)
         except NoActiveGroupCall as exc:
             raise RuntimeError(
                 "No active voice chat found. Start the call (or pass --auto-start) and try again."
@@ -389,7 +391,7 @@ async def record_call(args: argparse.Namespace) -> None:
         live_active = False
 
         with contextlib.suppress(NotInCallError):
-            await call.leave_call(args.chat)
+            await call.leave_call(chat_id)
 
         if live_queue is not None:
             await live_queue.put(None)
